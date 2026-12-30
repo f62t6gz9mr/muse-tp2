@@ -29,6 +29,7 @@
 #include "glimmer_gguf.hpp"
 #include "glimmer_kernels.cuh"
 #include "glimmer_tiled_sm86.cuh"
+#include "muse_attn_sm75.cuh"
 
 using namespace strata::glimmer;
 
@@ -81,18 +82,26 @@ static constexpr int MAX_T = 64;
 static volatile sig_atomic_t g_abort_req = 0;
 
 // Ping-pong NVLink FP32 AllReduce (double-buffered by step & 1, race-free under inter-GPU skew).
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;\n" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* p) {
+    uint32_t r;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];\n" : "=r"(r) : "l"(p) : "memory");
+    return r;
+}
+
 __global__ void k_nvlink_ar_fp32(
     const float* __restrict__ my_part,
     const float* __restrict__ peer_part,
     float* __restrict__ my_out,
-    volatile uint32_t* __restrict__ my_flag,
-    volatile uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ my_flag,
+    const uint32_t* __restrict__ peer_flag,
     uint32_t step, int n4) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        *my_flag = step;
-        while (*peer_flag < step) {}
-        __threadfence_system();
+        st_release_sys_u32(my_flag, step);
+        while (ld_acquire_sys_u32(peer_flag) < step) {}
     }
     __syncthreads();
     const float4* a = reinterpret_cast<const float4*>(my_part);
@@ -106,10 +115,9 @@ __global__ void k_nvlink_ar_fp32(
 }
 
 // Signal that peer-readable buffer (e.g., GPU1 top-16 cands) is ready over NVLink.
-__global__ void k_nvlink_signal(volatile uint32_t* flag, uint32_t step) {
+__global__ void k_nvlink_signal(uint32_t* flag, uint32_t step) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        *flag = step;
+        st_release_sys_u32(flag, step);
     }
 }
 
@@ -122,7 +130,7 @@ __global__ void k_merge_topk16_tp2(
     const uint8_t* __restrict__ n1,
     kernels::DraftCand* __restrict__ out,
     uint8_t* __restrict__ out_cnt,
-    volatile uint32_t* __restrict__ peer_flag,
+    const uint32_t* __restrict__ peer_flag,
     uint32_t step,
     int n_active_rows,
     int id_offset) {
@@ -134,8 +142,7 @@ __global__ void k_merge_topk16_tp2(
         return;
     }
     if (lane == 0) {
-        while (*peer_flag < step) {}
-        __threadfence_system();
+        while (ld_acquire_sys_u32(peer_flag) < step) {}
     }
     __syncwarp();
 
@@ -317,6 +324,7 @@ struct DevCtx {
     float *res=0, *x_norm=0, *branch[2]={0,0}, *branch_sum=0;
     void *q8_1=0, *ffn_q8_1=0, *df_fc_q8_1=0;
     float *q=0, *k=0, *v=0, *attn_gate=0, *attn_out=0;
+    float *attn_part_o=0, *attn_part_m=0, *attn_part_l=0;
     float *part_buf=0; size_t part_floats=0;
     float *logits=0, *best_val=0;
     uint32_t* ar_flag = nullptr; uint32_t ar_step = 0;
@@ -450,7 +458,8 @@ static void allreduce_branch(DevCtx ctxs[2], int n_elems) {
     }
 }
 
-static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, bool capture_taps, int logit_rows, bool want_topk16 = false) {
+static bool g_use_attn75 = true;
+static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, int pos_hint, bool capture_taps, int logit_rows, bool want_topk16 = false) {
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
     for (int d = 0; d < 2; ++d) {
         auto& c = ctxs[d];
@@ -476,9 +485,15 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, bool capture_
             kernels::k_qk_norm_rope_kv<<<dim3(NH_HALF + NKV_HALF, T), HD / 2, 0, c.stream>>>(
                 c.q, c.k, c.v, lw.q_norm, lw.k_norm, lw.cache_k, lw.cache_v,
                 c.d_pos, kv_cap, NH_HALF, NKV_HALF, HD, RMS_EPS, ROPE_BASE, lw.use_rope, kv_cap, true);
-            kernels::k_gqa_attention_fp16_w<<<dim3(NH_HALF, T), 256, 0, c.stream>>>(
-                c.q, lw.cache_k, lw.cache_v, c.attn_out,
-                c.d_pos, NH_HALF, NKV_HALF, HD, lw.use_rope ? SW_WIN : 0, kv_cap, true, attn_scale);
+            if (!(g_use_attn75 && muse_attn::launch_gqa_sm75(
+                    c.q, lw.cache_k, lw.cache_v, c.attn_out,
+                    c.attn_part_o, c.attn_part_m, c.attn_part_l,
+                    c.d_pos, pos_hint, T, NH_HALF, NKV_HALF,
+                    lw.use_rope ? SW_WIN : 0, kv_cap, true, attn_scale, c.stream))) {
+                kernels::k_gqa_attention_fp16_w<<<dim3(NH_HALF, T), 256, 0, c.stream>>>(
+                    c.q, lw.cache_k, lw.cache_v, c.attn_out,
+                    c.d_pos, NH_HALF, NKV_HALF, HD, lw.use_rope ? SW_WIN : 0, kv_cap, true, attn_scale);
+            }
             kernels::launch_attn_gate_quant_q8_1(c.attn_out, c.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(c.q8_1), T * QDIM_HALF, c.stream);
             proj_q4k(c, lw.wo, c.q8_1, cur_branch(c), QDIM_HALF, H, T);
         }
@@ -586,9 +601,15 @@ static void draft_propose_tp2(DevCtx ctxs[2], int32_t anchor, int df_pos0, int d
             kernels::k_qk_norm_rope_kv<<<dim3(NH_HALF + DF_NKV_HALF, M), HD / 2, 0, c.stream>>>(
                 c.q, c.k, c.v, dl.q_norm, dl.k_norm, dl.cache_k, dl.cache_v,
                 c.d_pos, SW_WIN, NH_HALF, DF_NKV_HALF, HD, RMS_EPS, ROPE_BASE, true, SW_WIN, false);
-            kernels::k_gqa_attention_fp16_w<<<dim3(NH_HALF, M), 256, 0, c.stream>>>(
-                c.q, dl.cache_k, dl.cache_v, c.attn_out,
-                c.df_d_kv_len, NH_HALF, DF_NKV_HALF, HD, SW_WIN, SW_WIN, false, attn_scale);
+            if (!(g_use_attn75 && muse_attn::launch_gqa_sm75(
+                    c.q, dl.cache_k, dl.cache_v, c.attn_out,
+                    c.attn_part_o, c.attn_part_m, c.attn_part_l,
+                    c.df_d_kv_len, kv_len, M, NH_HALF, DF_NKV_HALF,
+                    SW_WIN, SW_WIN, false, attn_scale, c.stream))) {
+                kernels::k_gqa_attention_fp16_w<<<dim3(NH_HALF, M), 256, 0, c.stream>>>(
+                    c.q, dl.cache_k, dl.cache_v, c.attn_out,
+                    c.df_d_kv_len, NH_HALF, DF_NKV_HALF, HD, SW_WIN, SW_WIN, false, attn_scale);
+            }
             kernels::launch_quantize_q8_1(c.attn_out, reinterpret_cast<kernels::Q81BlockRaw*>(c.q8_1), M * QDIM_HALF, c.stream);
             proj_q4k(c, dl.wo, c.q8_1, cur_branch(c), QDIM_HALF, H, M);
         }
@@ -822,7 +843,7 @@ static GenResult run_generate(
             CK(cudaMemcpyAsync(ctxs[d].d_ids, prompt.data() + pos, ch * 4, cudaMemcpyHostToDevice, ctxs[d].stream));
             k_set_i32<<<1, 1, 0, ctxs[d].stream>>>(ctxs[d].d_pos, pos);
         }
-        forward_target_tp2(ctxs, ch, max_seq, true, last ? 1 : 0, last && use_sampling);
+        forward_target_tp2(ctxs, ch, max_seq, pos, true, last ? 1 : 0, last && use_sampling);
         ingest_draft_taps_tp2(ctxs, ch, pos);
         for (int i = 0; i < ch; ++i) kv_cache_tokens.push_back(prompt[pos + i]);
         pos += ch;
@@ -875,7 +896,7 @@ static GenResult run_generate(
             CK(cudaMemcpyAsync(ctxs[d].d_ids, verify_in, W * 4, cudaMemcpyHostToDevice, ctxs[d].stream));
             k_set_i32<<<1, 1, 0, ctxs[d].stream>>>(ctxs[d].d_pos, pos);
         }
-        forward_target_tp2(ctxs, W, max_seq, true, W, use_sampling);
+        forward_target_tp2(ctxs, W, max_seq, pos, true, W, use_sampling);
 
         int acc = 0;
         int32_t bonus = 0;
@@ -975,6 +996,7 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("MUSE_DRAFT_K")) draft_k = std::atoi(e);
     bool use_selector = true;
     if (const char* e = std::getenv("MUSE_USE_SELECTOR")) use_selector = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("MUSE_USE_ATTN75")) g_use_attn75 = (std::atoi(e) != 0);
     if (draft_k < 1) draft_k = 1;
     if (draft_k > DF_STEPS) draft_k = DF_STEPS;
 
@@ -1076,6 +1098,9 @@ int main(int argc, char** argv) {
         CK(cudaMalloc(&c.v, (size_t)MAX_T * DF_KV_DIM_HALF * 4));
         CK(cudaMalloc(&c.attn_gate, (size_t)MAX_T * QDIM_HALF * 4));
         CK(cudaMalloc(&c.attn_out, (size_t)MAX_T * QDIM_HALF * 4));
+        CK(cudaMalloc(&c.attn_part_o, (size_t)muse_attn::kMaxPartSlots * HD * 4));
+        CK(cudaMalloc(&c.attn_part_m, (size_t)muse_attn::kMaxPartSlots * 4));
+        CK(cudaMalloc(&c.attn_part_l, (size_t)muse_attn::kMaxPartSlots * 4));
         c.part_floats = (size_t)8 * MAX_T * H;
         CK(cudaMalloc(&c.part_buf, c.part_floats * 4));
         CK(cudaMalloc(&c.logits, (size_t)DF_BLOCK * V_HALF * 4));
@@ -1118,8 +1143,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "GPU%d ready: used=%.2f GiB / %.2f GiB (free=%.2f GiB) max_seq=%d\n",
                 d, (tot_b - free_b) / 1073741824.0, tot_b / 1073741824.0, free_b / 1073741824.0, max_seq);
     }
-    fprintf(stderr, "TP=2 + DFlash2 (selector=%d, dk=%d, max_seq=%d) loaded in %.2fs\n",
-            use_selector ? 1 : 0, draft_k, max_seq,
+    fprintf(stderr, "TP=2 + DFlash2 (selector=%d, attn75=%d, dk=%d, max_seq=%d) loaded in %.2fs\n",
+            use_selector ? 1 : 0, g_use_attn75 ? 1 : 0, draft_k, max_seq,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_load).count());
 
     std::vector<int32_t> kv_tokens;
