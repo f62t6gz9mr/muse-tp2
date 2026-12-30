@@ -463,8 +463,13 @@ static void allreduce_branch(DevCtx ctxs[2], int n_elems) {
 }
 
 static bool g_use_attn75 = true;
+static bool g_prof_pp = false;
 static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, bool capture_taps, int logit_rows, bool want_topk16 = false) {
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const bool prof = g_prof_pp && (T >= 32);
+    double t_qkv = 0, t_attn = 0, t_wo = 0, t_ar1 = 0, t_gu = 0, t_dn = 0, t_ar2 = 0, t_res = 0;
+    auto now_ms = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    auto sync0 = [&]() { CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(ctxs[0].stream)); CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(ctxs[1].stream)); };
     for (int d = 0; d < 2; ++d) {
         auto& c = ctxs[d];
         CK(cudaSetDevice(d));
@@ -473,6 +478,8 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, 
     }
     int next_tap = 0;
     for (int l = 0; l < N_LAYERS; ++l) {
+        double a0 = 0;
+        if (prof) { sync0(); a0 = now_ms(); }
         for (int d = 0; d < 2; ++d) {
             auto& c = ctxs[d]; auto& lw = c.layers[l];
             CK(cudaSetDevice(d));
@@ -485,6 +492,11 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, 
                 proj_q4k(c, lw.wv, c.q8_1, c.v, H, HD, T);
                 proj_q4k(c, lw.wgate, c.q8_1, c.attn_gate, H, QDIM_HALF, T);
             }
+        }
+        if (prof) { sync0(); double a1 = now_ms(); t_qkv += a1 - a0; a0 = a1; }
+        for (int d = 0; d < 2; ++d) {
+            auto& c = ctxs[d]; auto& lw = c.layers[l];
+            CK(cudaSetDevice(d));
             kernels::k_qk_norm_rope_kv<<<dim3(NH_HALF + NKV_HALF, T), HD / 2, 0, c.stream>>>(
                 c.q, c.k, c.v, lw.q_norm, lw.k_norm, lw.cache_k, lw.cache_v,
                 c.d_pos, kv_cap, NH_HALF, NKV_HALF, HD, RMS_EPS, ROPE_BASE, lw.use_rope, kv_cap, true);
@@ -497,20 +509,34 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, 
                     c.q, lw.cache_k, lw.cache_v, c.attn_out,
                     c.d_pos, NH_HALF, NKV_HALF, HD, lw.use_rope ? SW_WIN : 0, kv_cap, true, attn_scale);
             }
+        }
+        if (prof) { sync0(); double a1 = now_ms(); t_attn += a1 - a0; a0 = a1; }
+        for (int d = 0; d < 2; ++d) {
+            auto& c = ctxs[d]; auto& lw = c.layers[l];
+            CK(cudaSetDevice(d));
             kernels::launch_attn_gate_quant_q8_1(c.attn_out, c.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(c.q8_1), T * QDIM_HALF, c.stream);
             proj_q4k(c, lw.wo, c.q8_1, cur_branch(c), QDIM_HALF, H, T);
         }
+        if (prof) { sync0(); double a1 = now_ms(); t_wo += a1 - a0; a0 = a1; }
         allreduce_branch(ctxs, T * H);
+        if (prof) { sync0(); double a1 = now_ms(); t_ar1 += a1 - a0; a0 = a1; }
         for (int d = 0; d < 2; ++d) {
             auto& c = ctxs[d]; auto& lw = c.layers[l];
             CK(cudaSetDevice(d));
             kernels::launch_residual_rmsnorm_q8_1(c.res, c.branch_sum, lw.post_attn_norm, lw.ffn_norm, c.x_norm,
                                                   reinterpret_cast<kernels::Q81BlockRaw*>(c.q8_1), T, H, POST_EPS, RMS_EPS, c.stream);
             tiled86::launch_q4k_tiled_ffn_gu_tc(lw.wffn_gate, lw.wffn_up, c.q8_1, c.ffn_q8_1, H, I_HALF, T, c.stream);
+        }
+        if (prof) { sync0(); double a1 = now_ms(); t_gu += a1 - a0; a0 = a1; }
+        for (int d = 0; d < 2; ++d) {
+            auto& c = ctxs[d]; auto& lw = c.layers[l];
+            CK(cudaSetDevice(d));
             if (T <= 3) tiled86::launch_q4k_tiled_gemv(lw.wffn_down, c.ffn_q8_1, cur_branch(c), I_HALF, H, T, c.stream);
             else        tiled86::launch_q4k_tiled_tc(lw.wffn_down, c.ffn_q8_1, cur_branch(c), c.part_buf, c.part_floats, I_HALF, H, T, c.stream);
         }
+        if (prof) { sync0(); double a1 = now_ms(); t_dn += a1 - a0; a0 = a1; }
         allreduce_branch(ctxs, T * H);
+        if (prof) { sync0(); double a1 = now_ms(); t_ar2 += a1 - a0; a0 = a1; }
         const bool is_tap = capture_taps && (next_tap < 5) && (l == DF_TAP_LAYERS[next_tap]);
         for (int d = 0; d < 2; ++d) {
             auto& c = ctxs[d];
@@ -524,7 +550,17 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, 
                                      cudaMemcpyDeviceToDevice, c.stream));
             }
         }
+        if (prof) { sync0(); t_res += now_ms() - a0; }
         if (is_tap) ++next_tap;
+    }
+    if (prof) {
+        static int pc = 0;
+        if (pc < 3) {
+            fprintf(stderr, "[prof-pp T=%d pos=%d] qkv=%.2f attn=%.2f wo=%.2f ar1=%.2f gu=%.2f dn=%.2f ar2=%.2f res=%.2f sum=%.2f ms\n",
+                    T, pos_hint, t_qkv, t_attn, t_wo, t_ar1, t_gu, t_dn, t_ar2, t_res,
+                    t_qkv + t_attn + t_wo + t_ar1 + t_gu + t_dn + t_ar2 + t_res);
+            ++pc;
+        }
     }
     if (logit_rows > 0) {
         const int off = (T - logit_rows);
@@ -772,6 +808,51 @@ struct GpuKvSlot {
     int min_valid_reuse() const { return (sw_valid_start == 0) ? 0 : (sw_valid_start + SW_WIN); }
 };
 
+struct PinnedHostBuf {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    bool pinned = false;
+    PinnedHostBuf() = default;
+    PinnedHostBuf(const PinnedHostBuf&) = delete;
+    PinnedHostBuf& operator=(const PinnedHostBuf&) = delete;
+    PinnedHostBuf(PinnedHostBuf&& o) noexcept : ptr(o.ptr), cap(o.cap), pinned(o.pinned) {
+        o.ptr = nullptr; o.cap = 0; o.pinned = false;
+    }
+    PinnedHostBuf& operator=(PinnedHostBuf&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr = o.ptr; cap = o.cap; pinned = o.pinned;
+            o.ptr = nullptr; o.cap = 0; o.pinned = false;
+        }
+        return *this;
+    }
+    ~PinnedHostBuf() { release(); }
+    void release() {
+        if (ptr) {
+            if (pinned) cudaFreeHost(ptr);
+            else std::free(ptr);
+            ptr = nullptr; cap = 0; pinned = false;
+        }
+    }
+    void ensure(size_t need) {
+        if (ptr && cap >= need) return;
+        release();
+        const size_t gran = 64ULL * 1024ULL * 1024ULL;
+        const size_t alloc_sz = ((need + gran - 1) / gran) * gran;
+        void* p = nullptr;
+        if (cudaMallocHost(&p, alloc_sz) == cudaSuccess && p) {
+            ptr = static_cast<uint8_t*>(p);
+            cap = alloc_sz;
+            pinned = true;
+        } else {
+            cudaGetLastError();
+            ptr = static_cast<uint8_t*>(std::malloc(need));
+            cap = ptr ? need : 0;
+            pinned = false;
+        }
+    }
+};
+
 struct HostKvSession {
     std::vector<int32_t> tokens;
     int len = 0;
@@ -779,8 +860,42 @@ struct HostKvSession {
     int min_valid_reuse = 0;
     uint64_t last_used = 0;
     size_t total_bytes = 0;
-    std::vector<uint8_t> buf[2]; // per-GPU packed: 13 global K+V [0..len) + 39 SW K+V [sw_start..len) + 5 draft K+V [sw_start..len)
+    PinnedHostBuf buf[2]; // per-GPU pinned DMA buffer: 13 global K+V [0..len) + 39 SW K+V [sw_start..len) + 5 draft K+V [sw_start..len)
 };
+
+// Reusable pinned DMA buffer pool (eliminates 400ms+ cudaMallocHost/cudaFreeHost on every SAVE/LOAD swap!)
+static std::vector<PinnedHostBuf> g_pinned_pool[2];
+
+static PinnedHostBuf pool_acquire(int d, size_t need) {
+    int best = -1;
+    size_t best_cap = SIZE_MAX;
+    for (int i = 0; i < (int)g_pinned_pool[d].size(); ++i) {
+        if (g_pinned_pool[d][i].cap >= need && g_pinned_pool[d][i].cap < best_cap) {
+            best_cap = g_pinned_pool[d][i].cap;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        PinnedHostBuf b = std::move(g_pinned_pool[d][best]);
+        g_pinned_pool[d].erase(g_pinned_pool[d].begin() + best);
+        return b;
+    }
+    if (!g_pinned_pool[d].empty()) {
+        g_pinned_pool[d].erase(g_pinned_pool[d].begin());
+    }
+    PinnedHostBuf b;
+    b.ensure(need);
+    return b;
+}
+
+static void pool_release(int d, PinnedHostBuf&& b) {
+    if (!b.ptr) return;
+    if (g_pinned_pool[d].size() < 4) {
+        g_pinned_pool[d].push_back(std::move(b));
+    } else {
+        b.release();
+    }
+}
 
 static void bind_gpu_slot(DevCtx ctxs[2], int slot_idx) {
     for (int d = 0; d < 2; ++d) {
@@ -837,7 +952,10 @@ static void save_gpu_slot_to_host(
             replace_idx = i;
         }
     }
+    PinnedHostBuf reuse_buf[2];
     if (replace_idx >= 0) {
+        reuse_buf[0] = std::move(host_slots[replace_idx].buf[0]);
+        reuse_buf[1] = std::move(host_slots[replace_idx].buf[1]);
         host_slots.erase(host_slots.begin() + replace_idx);
     }
 
@@ -851,6 +969,10 @@ static void save_gpu_slot_to_host(
         int lru = 0;
         for (int i = 1; i < (int)host_slots.size(); ++i)
             if (host_slots[i].last_used < host_slots[lru].last_used) lru = i;
+        if ((!reuse_buf[0].ptr || reuse_buf[0].cap < per_gpu_bytes) && host_slots[lru].buf[0].cap >= per_gpu_bytes) {
+            reuse_buf[0] = std::move(host_slots[lru].buf[0]);
+            reuse_buf[1] = std::move(host_slots[lru].buf[1]);
+        }
         host_slots.erase(host_slots.begin() + lru);
     }
 
@@ -861,13 +983,21 @@ static void save_gpu_slot_to_host(
     hs.min_valid_reuse = (sw_start == 0) ? 0 : (sw_start + SW_WIN);
     hs.last_used = tick;
     hs.total_bytes = per_gpu_bytes * 2;
-    hs.buf[0].resize(per_gpu_bytes);
-    hs.buf[1].resize(per_gpu_bytes);
+    hs.buf[0] = std::move(reuse_buf[0]);
+    hs.buf[1] = std::move(reuse_buf[1]);
+    if (!hs.buf[0].ptr || hs.buf[0].cap < per_gpu_bytes) {
+        pool_release(0, std::move(hs.buf[0]));
+        hs.buf[0] = pool_acquire(0, per_gpu_bytes);
+    }
+    if (!hs.buf[1].ptr || hs.buf[1].cap < per_gpu_bytes) {
+        pool_release(1, std::move(hs.buf[1]));
+        hs.buf[1] = pool_acquire(1, per_gpu_bytes);
+    }
 
     auto copy_dev = [&](int d) {
         CK(cudaSetDevice(d));
         CK(cudaStreamSynchronize(ctxs[d].stream));
-        uint8_t* dst = hs.buf[d].data();
+        uint8_t* dst = hs.buf[d].ptr;
         const size_t t_row = (size_t)NKV_HALF * HD * 2;
         const size_t d_row = (size_t)DF_NKV_HALF * HD * 2;
         for (int l = 0; l < N_LAYERS; ++l) {
@@ -875,29 +1005,31 @@ static void save_gpu_slot_to_host(
             const int start = lw.use_rope ? sw_start : 0;
             const size_t cnt = (size_t)(len - start);
             const size_t bytes = cnt * t_row;
-            CK(cudaMemcpy(dst, lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpyAsync(dst, lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost, ctxs[d].stream));
             dst += bytes;
-            CK(cudaMemcpy(dst, lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpyAsync(dst, lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost, ctxs[d].stream));
             dst += bytes;
         }
         for (int l = 0; l < DF_LAYERS; ++l) {
             auto& dl = ctxs[d].df_layers[l];
             const size_t bytes = (size_t)sw_len * d_row;
-            CK(cudaMemcpy(dst, dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpyAsync(dst, dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost, ctxs[d].stream));
             dst += bytes;
-            CK(cudaMemcpy(dst, dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpyAsync(dst, dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost, ctxs[d].stream));
             dst += bytes;
         }
+        CK(cudaStreamSynchronize(ctxs[d].stream));
     };
     std::thread th0(copy_dev, 0);
     std::thread th1(copy_dev, 1);
     th0.join(); th1.join();
 
+    const bool was_pinned = hs.buf[0].pinned && hs.buf[1].pinned;
     host_slots.push_back(std::move(hs));
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[kv-bank] SAVE slot=%d len=%d sw=[%d..%d) %.1f MiB in %.1f ms (host_slots=%zu, used=%.2f GiB)\n",
+    fprintf(stderr, "[kv-bank] SAVE slot=%d len=%d sw=[%d..%d) %.1f MiB in %.1f ms (pinned=%d host_slots=%zu, used=%.2f GiB)\n",
             slot_idx, len, sw_start, len, (per_gpu_bytes * 2) / 1048576.0, ms,
-            host_slots.size(), total_bytes() / 1073741824.0);
+            was_pinned ? 1 : 0, host_slots.size(), total_bytes() / 1073741824.0);
 }
 
 static void restore_host_to_gpu_slot(
@@ -909,7 +1041,7 @@ static void restore_host_to_gpu_slot(
     auto copy_dev = [&](int d) {
         CK(cudaSetDevice(d));
         CK(cudaStreamSynchronize(ctxs[d].stream));
-        const uint8_t* src = hs.buf[d].data();
+        const uint8_t* src = hs.buf[d].ptr;
         const size_t t_row = (size_t)NKV_HALF * HD * 2;
         const size_t d_row = (size_t)DF_NKV_HALF * HD * 2;
         for (int l = 0; l < N_LAYERS; ++l) {
@@ -917,17 +1049,17 @@ static void restore_host_to_gpu_slot(
             const int start = lw.use_rope ? sw_start : 0;
             const size_t cnt = (size_t)(len - start);
             const size_t bytes = cnt * t_row;
-            CK(cudaMemcpy(lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpyAsync(lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice, ctxs[d].stream));
             src += bytes;
-            CK(cudaMemcpy(lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpyAsync(lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice, ctxs[d].stream));
             src += bytes;
         }
         for (int l = 0; l < DF_LAYERS; ++l) {
             auto& dl = ctxs[d].df_layers[l];
             const size_t bytes = (size_t)sw_len * d_row;
-            CK(cudaMemcpy(dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpyAsync(dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice, ctxs[d].stream));
             src += bytes;
-            CK(cudaMemcpy(dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpyAsync(dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice, ctxs[d].stream));
             src += bytes;
         }
         CK(cudaStreamSynchronize(ctxs[d].stream));
@@ -939,6 +1071,8 @@ static void restore_host_to_gpu_slot(
     gslot.tokens = std::move(hs.tokens);
     gslot.sw_valid_start = hs.sw_start;
     gslot.last_used = tick;
+    pool_release(0, std::move(hs.buf[0]));
+    pool_release(1, std::move(hs.buf[1]));
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "[kv-bank] LOAD slot=%d len=%d sw=[%d..%d) %.1f MiB in %.1f ms\n",
             slot_idx, len, sw_start, len, hs.total_bytes / 1048576.0, ms);
@@ -1186,6 +1320,7 @@ int main(int argc, char** argv) {
     bool use_selector = true;
     if (const char* e = std::getenv("MUSE_USE_SELECTOR")) use_selector = (std::atoi(e) != 0);
     if (const char* e = std::getenv("MUSE_USE_ATTN75")) g_use_attn75 = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("MUSE_PROFILE_PP")) g_prof_pp = (std::atoi(e) != 0);
     if (draft_k < 1) draft_k = 1;
     if (draft_k > DF_STEPS) draft_k = DF_STEPS;
 
@@ -1396,6 +1531,8 @@ int main(int argc, char** argv) {
         if (line == "RESET") {
             for (auto& gs : gpu_slots) { gs.tokens.clear(); gs.sw_valid_start = 0; gs.last_used = 0; }
             host_slots.clear();
+            g_pinned_pool[0].clear();
+            g_pinned_pool[1].clear();
             printf("OK\n"); fflush(stdout); continue;
         }
         if (line == "QUIT") { break; }
