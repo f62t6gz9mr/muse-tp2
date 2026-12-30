@@ -815,7 +815,7 @@ class Handler(BaseHTTPRequestHandler):
         rate = (g_n - 1) / dec_s if dec_s > 0.01 and g_n > 1 else 0.0
         acc_len = acc / rnd if rnd > 0 else 0.0
         sys.stderr.write(
-            f"[muse-stat] {tag} prompt={p_n}(reused={reused}) gen={g_n} rounds={rnd} "
+            f"[muse-stat] {tag} prompt={p_n}(reused={reused},slot={stats.get('slot',0)},host={stats.get('host',0)}) gen={g_n} rounds={rnd} "
             f"avg_acc={acc_len:.2f} pp={pp_s:.2f}s dec={dec_s:.2f}s rate={rate:.1f} tok/s "
             f"(d={stats.get('draft_ms', 0)} v={stats.get('verify_ms', 0)} t={stats.get('tap_ms', 0)}ms)\n"
         )

@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <atomic>
 #include <csignal>
+#include <thread>
 
 #include "glimmer_gguf.hpp"
 #include "glimmer_kernels.cuh"
@@ -78,6 +79,7 @@ static constexpr float LOGIT_SCALE = 0.1961161345243454f;
 static constexpr float LOGIT_SOFTCAP = 20.0f;
 static constexpr size_t Q4K_BLOCK_BYTES = 144;
 static constexpr int MAX_T = 64;
+static constexpr int MAX_GPU_SLOTS = 2;
 
 static volatile sig_atomic_t g_abort_req = 0;
 
@@ -289,6 +291,7 @@ struct TargetLayer {
     void *wq=0, *wk=0, *wv=0, *wgate=0, *wo=0, *wffn_gate=0, *wffn_up=0, *wffn_down=0;
     float *attn_norm=0, *post_attn_norm=0, *ffn_norm=0, *post_ffn_norm=0, *q_norm=0, *k_norm=0;
     __half *cache_k=0, *cache_v=0;
+    __half *slot_k[MAX_GPU_SLOTS]={0,0}, *slot_v[MAX_GPU_SLOTS]={0,0};
     bool use_rope = true;
 };
 
@@ -298,6 +301,7 @@ struct DraftLayer {
     float *attn_conv_base=0, *ffn_conv_base=0;
     float *attn_norm=0, *ffn_norm=0, *q_norm=0, *k_norm=0;
     __half *cache_k=0, *cache_v=0;
+    __half *slot_k[MAX_GPU_SLOTS]={0,0}, *slot_v[MAX_GPU_SLOTS]={0,0};
 };
 
 struct DevCtx {
@@ -459,7 +463,7 @@ static void allreduce_branch(DevCtx ctxs[2], int n_elems) {
 }
 
 static bool g_use_attn75 = true;
-static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, int pos_hint, bool capture_taps, int logit_rows, bool want_topk16 = false) {
+static void forward_target_tp2(DevCtx ctxs[2], int T, int kv_cap, int pos_hint, bool capture_taps, int logit_rows, bool want_topk16 = false) {
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
     for (int d = 0; d < 2; ++d) {
         auto& c = ctxs[d];
@@ -481,7 +485,6 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, int pos_hint,
                 proj_q4k(c, lw.wv, c.q8_1, c.v, H, HD, T);
                 proj_q4k(c, lw.wgate, c.q8_1, c.attn_gate, H, QDIM_HALF, T);
             }
-            const int kv_cap = lw.use_rope ? SW_WIN : max_seq;
             kernels::k_qk_norm_rope_kv<<<dim3(NH_HALF + NKV_HALF, T), HD / 2, 0, c.stream>>>(
                 c.q, c.k, c.v, lw.q_norm, lw.k_norm, lw.cache_k, lw.cache_v,
                 c.d_pos, kv_cap, NH_HALF, NKV_HALF, HD, RMS_EPS, ROPE_BASE, lw.use_rope, kv_cap, true);
@@ -553,7 +556,7 @@ static void forward_target_tp2(DevCtx ctxs[2], int T, int max_seq, int pos_hint,
     }
 }
 
-static void ingest_draft_taps_tp2(DevCtx ctxs[2], int T, int df_pos0) {
+static void ingest_draft_taps_tp2(DevCtx ctxs[2], int T, int df_pos0, int kv_cap) {
     if (T <= 0) return;
     for (int d = 0; d < 2; ++d) {
         auto& c = ctxs[d];
@@ -568,16 +571,14 @@ static void ingest_draft_taps_tp2(DevCtx ctxs[2], int T, int df_pos0) {
             proj_q4k(c, dl.wv, c.q8_1, c.v, H, DF_KV_DIM_HALF, T);
             kernels::k_qk_norm_rope_kv<<<dim3(DF_NKV_HALF, T), HD / 2, 0, c.stream>>>(
                 nullptr, c.k, c.v, dl.q_norm, dl.k_norm, dl.cache_k, dl.cache_v,
-                c.d_pos, SW_WIN, NH_HALF, DF_NKV_HALF, HD, RMS_EPS, ROPE_BASE, true, SW_WIN, false);
+                c.d_pos, kv_cap, NH_HALF, DF_NKV_HALF, HD, RMS_EPS, ROPE_BASE, true, kv_cap, false);
         }
     }
 }
 
-static void draft_propose_tp2(DevCtx ctxs[2], int32_t anchor, int df_pos0, int draft_k, bool use_selector, int32_t* out_draft_ids) {
+static void draft_propose_tp2(DevCtx ctxs[2], int32_t anchor, int df_pos0, int kv_cap, int draft_k, bool use_selector, int32_t* out_draft_ids) {
     const int M = DF_BLOCK;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    // IMPORTANT: do NOT clamp to SW_WIN! k_gqa_attention_fp16_w computes p0 = max(0, end_p - SW_WIN)
-    // and wraps slots by & (SW_WIN - 1). Clamping breaks context > 2048 tokens!
     const int kv_len = df_pos0 + M;
     for (int d = 0; d < 2; ++d) {
         auto& c = ctxs[d];
@@ -600,15 +601,15 @@ static void draft_propose_tp2(DevCtx ctxs[2], int32_t anchor, int df_pos0, int d
                                                dl.wv, c.v, DF_KV_DIM_HALF, nullptr, nullptr, 0, c.q8_1, H, M, c.stream);
             kernels::k_qk_norm_rope_kv<<<dim3(NH_HALF + DF_NKV_HALF, M), HD / 2, 0, c.stream>>>(
                 c.q, c.k, c.v, dl.q_norm, dl.k_norm, dl.cache_k, dl.cache_v,
-                c.d_pos, SW_WIN, NH_HALF, DF_NKV_HALF, HD, RMS_EPS, ROPE_BASE, true, SW_WIN, false);
+                c.d_pos, kv_cap, NH_HALF, DF_NKV_HALF, HD, RMS_EPS, ROPE_BASE, true, kv_cap, false);
             if (!(g_use_attn75 && muse_attn::launch_gqa_sm75(
                     c.q, dl.cache_k, dl.cache_v, c.attn_out,
                     c.attn_part_o, c.attn_part_m, c.attn_part_l,
                     c.df_d_kv_len, kv_len, M, NH_HALF, DF_NKV_HALF,
-                    SW_WIN, SW_WIN, false, attn_scale, c.stream))) {
+                    SW_WIN, kv_cap, false, attn_scale, c.stream))) {
                 kernels::k_gqa_attention_fp16_w<<<dim3(NH_HALF, M), 256, 0, c.stream>>>(
                     c.q, dl.cache_k, dl.cache_v, c.attn_out,
-                    c.df_d_kv_len, NH_HALF, DF_NKV_HALF, HD, SW_WIN, SW_WIN, false, attn_scale);
+                    c.df_d_kv_len, NH_HALF, DF_NKV_HALF, HD, SW_WIN, kv_cap, false, attn_scale);
             }
             kernels::launch_quantize_q8_1(c.attn_out, reinterpret_cast<kernels::Q81BlockRaw*>(c.q8_1), M * QDIM_HALF, c.stream);
             proj_q4k(c, dl.wo, c.q8_1, cur_branch(c), QDIM_HALF, H, M);
@@ -763,10 +764,191 @@ static int common_prefix_len(const std::vector<int32_t>& a, const std::vector<in
 
 static void handle_sigint(int) { g_abort_req = 1; }
 
+struct GpuKvSlot {
+    int cap = 0;
+    int sw_valid_start = 0; // lowest position whose SW+draft KV is materialized (0 for fresh GPU slot)
+    uint64_t last_used = 0;
+    std::vector<int32_t> tokens;
+    int min_valid_reuse() const { return (sw_valid_start == 0) ? 0 : (sw_valid_start + SW_WIN); }
+};
+
+struct HostKvSession {
+    std::vector<int32_t> tokens;
+    int len = 0;
+    int sw_start = 0;
+    int min_valid_reuse = 0;
+    uint64_t last_used = 0;
+    size_t total_bytes = 0;
+    std::vector<uint8_t> buf[2]; // per-GPU packed: 13 global K+V [0..len) + 39 SW K+V [sw_start..len) + 5 draft K+V [sw_start..len)
+};
+
+static void bind_gpu_slot(DevCtx ctxs[2], int slot_idx) {
+    for (int d = 0; d < 2; ++d) {
+        auto& c = ctxs[d];
+        for (int l = 0; l < N_LAYERS; ++l) {
+            c.layers[l].cache_k = c.layers[l].slot_k[slot_idx];
+            c.layers[l].cache_v = c.layers[l].slot_v[slot_idx];
+        }
+        for (int l = 0; l < DF_LAYERS; ++l) {
+            c.df_layers[l].cache_k = c.df_layers[l].slot_k[slot_idx];
+            c.df_layers[l].cache_v = c.df_layers[l].slot_v[slot_idx];
+        }
+    }
+}
+
+static bool is_tier1_match(int old_len, int reuse) {
+    if (reuse < 256) return false;
+    const int evicted = old_len - reuse;
+    return (evicted <= 8192) || ((int64_t)reuse * 4 >= (int64_t)old_len * 3);
+}
+
+static size_t calc_host_session_bytes_per_gpu(int len, int sw_start) {
+    const int sw_len = len - sw_start;
+    const size_t t_row = (size_t)NKV_HALF * HD * 2;
+    const size_t d_row = (size_t)DF_NKV_HALF * HD * 2;
+    int n_glob = 0, n_sw = 0;
+    for (int l = 0; l < N_LAYERS; ++l) { if ((l % 4) == 3) ++n_glob; else ++n_sw; }
+    return (size_t)n_glob * 2 * (size_t)len * t_row
+         + (size_t)n_sw * 2 * (size_t)sw_len * t_row
+         + (size_t)DF_LAYERS * 2 * (size_t)sw_len * d_row;
+}
+
+static void save_gpu_slot_to_host(
+    DevCtx ctxs[2], int slot_idx, const GpuKvSlot& gslot,
+    std::vector<HostKvSession>& host_slots,
+    int max_host_slots, size_t max_host_bytes, int sw_save_len, uint64_t tick) {
+    const int len = (int)gslot.tokens.size();
+    if (len <= 0 || max_host_slots <= 0) return;
+
+    const int sw_start = std::max(gslot.sw_valid_start, std::max(0, len - sw_save_len));
+    if (sw_start > 0 && sw_start + SW_WIN > len) return;
+    const int sw_len = len - sw_start;
+    const size_t per_gpu_bytes = calc_host_session_bytes_per_gpu(len, sw_start);
+    if (per_gpu_bytes * 2 > max_host_bytes) return;
+
+    auto t0 = std::chrono::steady_clock::now();
+    // Replace existing host session representing the same conversation (avoid duplicates!)
+    int replace_idx = -1;
+    int best_reuse = 0;
+    for (int i = 0; i < (int)host_slots.size(); ++i) {
+        int r = common_prefix_len(host_slots[i].tokens, gslot.tokens);
+        if (is_tier1_match(host_slots[i].len, r) && r > best_reuse) {
+            best_reuse = r;
+            replace_idx = i;
+        }
+    }
+    if (replace_idx >= 0) {
+        host_slots.erase(host_slots.begin() + replace_idx);
+    }
+
+    auto total_bytes = [&]() {
+        size_t s = 0;
+        for (const auto& h : host_slots) s += h.total_bytes;
+        return s;
+    };
+    while (!host_slots.empty() &&
+           ((int)host_slots.size() >= max_host_slots || total_bytes() + per_gpu_bytes * 2 > max_host_bytes)) {
+        int lru = 0;
+        for (int i = 1; i < (int)host_slots.size(); ++i)
+            if (host_slots[i].last_used < host_slots[lru].last_used) lru = i;
+        host_slots.erase(host_slots.begin() + lru);
+    }
+
+    HostKvSession hs;
+    hs.tokens = gslot.tokens;
+    hs.len = len;
+    hs.sw_start = sw_start;
+    hs.min_valid_reuse = (sw_start == 0) ? 0 : (sw_start + SW_WIN);
+    hs.last_used = tick;
+    hs.total_bytes = per_gpu_bytes * 2;
+    hs.buf[0].resize(per_gpu_bytes);
+    hs.buf[1].resize(per_gpu_bytes);
+
+    auto copy_dev = [&](int d) {
+        CK(cudaSetDevice(d));
+        CK(cudaStreamSynchronize(ctxs[d].stream));
+        uint8_t* dst = hs.buf[d].data();
+        const size_t t_row = (size_t)NKV_HALF * HD * 2;
+        const size_t d_row = (size_t)DF_NKV_HALF * HD * 2;
+        for (int l = 0; l < N_LAYERS; ++l) {
+            auto& lw = ctxs[d].layers[l];
+            const int start = lw.use_rope ? sw_start : 0;
+            const size_t cnt = (size_t)(len - start);
+            const size_t bytes = cnt * t_row;
+            CK(cudaMemcpy(dst, lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            dst += bytes;
+            CK(cudaMemcpy(dst, lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            dst += bytes;
+        }
+        for (int l = 0; l < DF_LAYERS; ++l) {
+            auto& dl = ctxs[d].df_layers[l];
+            const size_t bytes = (size_t)sw_len * d_row;
+            CK(cudaMemcpy(dst, dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            dst += bytes;
+            CK(cudaMemcpy(dst, dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, bytes, cudaMemcpyDeviceToHost));
+            dst += bytes;
+        }
+    };
+    std::thread th0(copy_dev, 0);
+    std::thread th1(copy_dev, 1);
+    th0.join(); th1.join();
+
+    host_slots.push_back(std::move(hs));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[kv-bank] SAVE slot=%d len=%d sw=[%d..%d) %.1f MiB in %.1f ms (host_slots=%zu, used=%.2f GiB)\n",
+            slot_idx, len, sw_start, len, (per_gpu_bytes * 2) / 1048576.0, ms,
+            host_slots.size(), total_bytes() / 1073741824.0);
+}
+
+static void restore_host_to_gpu_slot(
+    DevCtx ctxs[2], int slot_idx, GpuKvSlot& gslot, HostKvSession&& hs, uint64_t tick) {
+    auto t0 = std::chrono::steady_clock::now();
+    const int len = hs.len;
+    const int sw_start = hs.sw_start;
+    const int sw_len = len - sw_start;
+    auto copy_dev = [&](int d) {
+        CK(cudaSetDevice(d));
+        CK(cudaStreamSynchronize(ctxs[d].stream));
+        const uint8_t* src = hs.buf[d].data();
+        const size_t t_row = (size_t)NKV_HALF * HD * 2;
+        const size_t d_row = (size_t)DF_NKV_HALF * HD * 2;
+        for (int l = 0; l < N_LAYERS; ++l) {
+            auto& lw = ctxs[d].layers[l];
+            const int start = lw.use_rope ? sw_start : 0;
+            const size_t cnt = (size_t)(len - start);
+            const size_t bytes = cnt * t_row;
+            CK(cudaMemcpy(lw.slot_k[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            src += bytes;
+            CK(cudaMemcpy(lw.slot_v[slot_idx] + (size_t)start * NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            src += bytes;
+        }
+        for (int l = 0; l < DF_LAYERS; ++l) {
+            auto& dl = ctxs[d].df_layers[l];
+            const size_t bytes = (size_t)sw_len * d_row;
+            CK(cudaMemcpy(dl.slot_k[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            src += bytes;
+            CK(cudaMemcpy(dl.slot_v[slot_idx] + (size_t)sw_start * DF_NKV_HALF * HD, src, bytes, cudaMemcpyHostToDevice));
+            src += bytes;
+        }
+        CK(cudaStreamSynchronize(ctxs[d].stream));
+    };
+    std::thread th0(copy_dev, 0);
+    std::thread th1(copy_dev, 1);
+    th0.join(); th1.join();
+
+    gslot.tokens = std::move(hs.tokens);
+    gslot.sw_valid_start = hs.sw_start;
+    gslot.last_used = tick;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[kv-bank] LOAD slot=%d len=%d sw=[%d..%d) %.1f MiB in %.1f ms\n",
+            slot_idx, len, sw_start, len, hs.total_bytes / 1048576.0, ms);
+}
+
 struct GenResult {
     std::vector<int32_t> generated;
     int prompt_tokens = 0;
     int reused_tokens = 0;
+    int slot_idx = 0;
     int rounds = 0;
     int accepted = 0;
     double pp_s = 0.0;
@@ -779,9 +961,9 @@ struct GenResult {
 
 static GenResult run_generate(
     DevCtx ctxs[2],
-    std::vector<int32_t>& kv_cache_tokens,
+    GpuKvSlot& gslot,
+    int slot_idx,
     const std::vector<int32_t>& prompt,
-    int max_seq,
     int max_tokens,
     int draft_k,
     bool use_selector,
@@ -793,11 +975,16 @@ static GenResult run_generate(
     bool stream_tokens,
     bool no_prefix_cache = false) {
 
+    const int slot_cap = gslot.cap;
+    bind_gpu_slot(ctxs, slot_idx);
+    auto& kv_cache_tokens = gslot.tokens;
+
     GenResult res;
     res.prompt_tokens = (int)prompt.size();
+    res.slot_idx = slot_idx;
     if (prompt.empty()) { res.finish_reason = "stop"; return res; }
-    if ((int)prompt.size() >= max_seq - 16) { res.finish_reason = "length"; return res; }
-    const int eff_max_gen = std::min(max_tokens, max_seq - (int)prompt.size() - draft_k - 2);
+    if ((int)prompt.size() >= slot_cap - DF_BLOCK - 2) { res.finish_reason = "length"; return res; }
+    const int eff_max_gen = std::min(max_tokens, slot_cap - (int)prompt.size() - DF_BLOCK - 2);
     if (eff_max_gen <= 0) { res.finish_reason = "length"; return res; }
 
     const bool use_sampling = (temp > 1e-4f);
@@ -810,26 +997,16 @@ static GenResult run_generate(
         return false;
     };
 
-    // Prefix KV cache reuse (only valid if reused <= prompt.size()-1 AND global layers retain all history
-    // AND sliding window layers hold the latest SW_WIN tokens up to reuse_pos).
-    // Safe invariant: kv_cache_tokens stores exact sequence of tokens currently materialized in BOTH target & draft KV!
+    // Linear full KV cache for BOTH target (all 52 layers) and draft (all 5 layers)!
+    // Any prefix >= gslot.min_valid_reuse is 100% exact and O(1) to roll back (zero ring-buffer loss).
     int reuse = 0;
     if (!no_prefix_cache && !kv_cache_tokens.empty()) {
         reuse = common_prefix_len(kv_cache_tokens, prompt);
         // Must recompute at least the last prompt token so we get fresh logits for token 0.
         if (reuse >= (int)prompt.size()) reuse = (int)prompt.size() - 1;
-        // Also ensure sliding window has not been corrupted by un-ingested speculative overshoot:
-        // we always keep kv_cache_tokens == exact ingested target+draft positions [0..kv_len-1],
-        // so ANY prefix <= kv_cache_tokens.size() is valid for global layers!
-        // WAIT: for sliding-window layers (ring buffer of 2048!), if kv_cache_tokens.size() > SW_WIN,
-        // older slots [0 .. kv_len - SW_WIN - 1] were overwritten! So prefix reuse is ONLY valid
-        // when (kv_cache_tokens.size() - reuse) <= 0 (no rollback at all) OR kv_cache_tokens.size() <= SW_WIN!
-        if ((int)kv_cache_tokens.size() > SW_WIN && reuse < (int)kv_cache_tokens.size()) {
-            // If we roll back even 1 token past SW_WIN, the oldest window slot (pos = reuse - 2048) was overwritten.
-            // Recompute the tail only? For safety, fall back to full prefill if rollback exceeds SW_WIN safety.
-            reuse = 0;
-        }
+        if (reuse < gslot.min_valid_reuse()) reuse = 0;
     }
+    if (reuse == 0) gslot.sw_valid_start = 0;
     res.reused_tokens = reuse;
     kv_cache_tokens.resize(reuse);
 
@@ -843,8 +1020,8 @@ static GenResult run_generate(
             CK(cudaMemcpyAsync(ctxs[d].d_ids, prompt.data() + pos, ch * 4, cudaMemcpyHostToDevice, ctxs[d].stream));
             k_set_i32<<<1, 1, 0, ctxs[d].stream>>>(ctxs[d].d_pos, pos);
         }
-        forward_target_tp2(ctxs, ch, max_seq, pos, true, last ? 1 : 0, last && use_sampling);
-        ingest_draft_taps_tp2(ctxs, ch, pos);
+        forward_target_tp2(ctxs, ch, slot_cap, pos, true, last ? 1 : 0, last && use_sampling);
+        ingest_draft_taps_tp2(ctxs, ch, pos, slot_cap);
         for (int i = 0; i < ch; ++i) kv_cache_tokens.push_back(prompt[pos + i]);
         pos += ch;
     }
@@ -885,7 +1062,7 @@ static GenResult run_generate(
         if (cur_dk <= 0) break;
 
         auto td0 = std::chrono::steady_clock::now();
-        draft_propose_tp2(ctxs, anchor, pos, cur_dk, use_selector, draft_ids);
+        draft_propose_tp2(ctxs, anchor, pos, slot_cap, cur_dk, use_selector, draft_ids);
         auto td1 = std::chrono::steady_clock::now();
 
         verify_in[0] = anchor;
@@ -896,7 +1073,7 @@ static GenResult run_generate(
             CK(cudaMemcpyAsync(ctxs[d].d_ids, verify_in, W * 4, cudaMemcpyHostToDevice, ctxs[d].stream));
             k_set_i32<<<1, 1, 0, ctxs[d].stream>>>(ctxs[d].d_pos, pos);
         }
-        forward_target_tp2(ctxs, W, max_seq, pos, true, W, use_sampling);
+        forward_target_tp2(ctxs, W, slot_cap, pos, true, W, use_sampling);
 
         int acc = 0;
         int32_t bonus = 0;
@@ -947,7 +1124,7 @@ static GenResult run_generate(
         // (and unaccepted draft slots past pos+adv will be overwritten by next step).
         // Record exact ingested tokens in kv_cache_tokens:
         if (adv > 0) {
-            ingest_draft_taps_tp2(ctxs, adv, pos);
+            ingest_draft_taps_tp2(ctxs, adv, pos, slot_cap);
             for (int i = 0; i < adv; ++i) kv_cache_tokens.push_back(verify_in[i]);
             pos += adv;
         }
@@ -993,6 +1170,18 @@ int main(int argc, char** argv) {
         if (argc > 6) max_seq = std::atoi(argv[6]);
     }
     if (const char* e = std::getenv("MUSE_MAX_SEQ")) max_seq = std::atoi(e);
+    int side_seq = stdio_mode ? 16384 : 0;
+    if (const char* e = std::getenv("MUSE_SIDE_SEQ")) side_seq = std::atoi(e);
+    int host_max_slots = 8;
+    if (const char* e = std::getenv("MUSE_HOST_SLOTS")) host_max_slots = std::max(0, std::atoi(e));
+    size_t host_max_bytes = (size_t)28 * 1024 * 1024 * 1024ULL;
+    if (const char* e = std::getenv("MUSE_HOST_RAM_GB")) host_max_bytes = (size_t)std::max(0, std::atoi(e)) * 1024ULL * 1024ULL * 1024ULL;
+    int host_sw_save = 8192;
+    if (const char* e = std::getenv("MUSE_HOST_SW_SAVE")) host_sw_save = std::max(SW_WIN, std::atoi(e));
+    int host_min_toks = 2048;
+    if (const char* e = std::getenv("MUSE_HOST_MIN_TOKS")) host_min_toks = std::max(256, std::atoi(e));
+    const int n_gpu_slots = (side_seq > 0) ? 2 : 1;
+    int gpu_caps[MAX_GPU_SLOTS] = {max_seq, side_seq};
     if (const char* e = std::getenv("MUSE_DRAFT_K")) draft_k = std::atoi(e);
     bool use_selector = true;
     if (const char* e = std::getenv("MUSE_USE_SELECTOR")) use_selector = (std::atoi(e) != 0);
@@ -1043,10 +1232,13 @@ int main(int argc, char** argv) {
             lw.post_ffn_norm = load_f32_vec(r, p + "post_ffw_norm.weight", H, 0, d);
             lw.q_norm = load_f32_vec(r, p + "attn_q_norm.weight", HD, 0, d);
             lw.k_norm = load_f32_vec(r, p + "attn_k_norm.weight", HD, 0, d);
-            int kv_cap = lw.use_rope ? SW_WIN : max_seq;
-            size_t kv_bytes = (size_t)kv_cap * NKV_HALF * HD * 2;
-            CK(cudaMalloc(&lw.cache_k, kv_bytes));
-            CK(cudaMalloc(&lw.cache_v, kv_bytes));
+            for (int s_i = 0; s_i < n_gpu_slots; ++s_i) {
+                size_t kv_bytes = (size_t)gpu_caps[s_i] * NKV_HALF * HD * 2;
+                CK(cudaMalloc(&lw.slot_k[s_i], kv_bytes));
+                CK(cudaMalloc(&lw.slot_v[s_i], kv_bytes));
+            }
+            lw.cache_k = lw.slot_k[0];
+            lw.cache_v = lw.slot_v[0];
         }
 
         c.df_fc = load_q4k_row_slice_tiled(dr, "fc.weight", 5 * H, 0, H, d, c.stream);
@@ -1070,9 +1262,13 @@ int main(int argc, char** argv) {
             dl.ffn_norm = load_f32_vec(dr, p + "ffn_norm.weight", H, 0, d);
             dl.q_norm = load_f32_vec(dr, p + "attn_q_norm.weight", HD, 0, d);
             dl.k_norm = load_f32_vec(dr, p + "attn_k_norm.weight", HD, 0, d);
-            size_t dkv_bytes = (size_t)SW_WIN * DF_NKV_HALF * HD * 2;
-            CK(cudaMalloc(&dl.cache_k, dkv_bytes));
-            CK(cudaMalloc(&dl.cache_v, dkv_bytes));
+            for (int s_i = 0; s_i < n_gpu_slots; ++s_i) {
+                size_t dkv_bytes = (size_t)gpu_caps[s_i] * DF_NKV_HALF * HD * 2;
+                CK(cudaMalloc(&dl.slot_k[s_i], dkv_bytes));
+                CK(cudaMalloc(&dl.slot_v[s_i], dkv_bytes));
+            }
+            dl.cache_k = dl.slot_k[0];
+            dl.cache_v = dl.slot_v[0];
         }
 
         if (d == 0) {
@@ -1147,7 +1343,14 @@ int main(int argc, char** argv) {
             use_selector ? 1 : 0, g_use_attn75 ? 1 : 0, draft_k, max_seq,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_load).count());
 
-    std::vector<int32_t> kv_tokens;
+    std::vector<GpuKvSlot> gpu_slots(n_gpu_slots);
+    for (int i = 0; i < n_gpu_slots; ++i) gpu_slots[i].cap = gpu_caps[i];
+    std::vector<HostKvSession> host_slots;
+    uint64_t kv_tick = 0;
+    fprintf(stderr, "KV-bank: gpu_slots=%d (main=%d, side=%d linear full) host_slots=%d host_ram=%.0f GiB sw_save=%d min_save=%d\n",
+            n_gpu_slots, gpu_caps[0], (n_gpu_slots > 1 ? gpu_caps[1] : 0),
+            host_max_slots, host_max_bytes / 1073741824.0, host_sw_save, host_min_toks);
+
     if (!stdio_mode) {
         std::vector<int32_t> prompt;
         FILE* f = fopen(arg3.c_str(), "r");
@@ -1155,7 +1358,7 @@ int main(int argc, char** argv) {
         int x; while (fscanf(f, "%d,", &x) == 1) prompt.push_back(x);
         fclose(f);
 
-        auto gr = run_generate(ctxs, kv_tokens, prompt, max_seq, max_tokens, draft_k, use_selector,
+        auto gr = run_generate(ctxs, gpu_slots[0], 0, prompt, max_tokens, draft_k, use_selector,
                                0.0f, 1.0f, 0, 0, {}, false, true);
         int gen_dec = std::max(0, (int)gr.generated.size() - 1);
         printf("[TP2+DF sel=%d dk=%d] prompt=%d gen=%zu rounds=%d avg_acc=%.2f (%.2f tok/r)\n",
@@ -1182,7 +1385,7 @@ int main(int argc, char** argv) {
     // Server replies:
     //   READY max_seq=<N> dk=<K> selector=<0|1>
     //   TOK <id>   (repeated during generation)
-    //   DONE prompt=<P> reused=<R> gen=<G> rounds=<N> acc=<A> pp_s=<f> dec_s=<f> draft_ms=<f> verify_ms=<f> tap_ms=<f> reason=<stop|length>
+    //   DONE prompt=<P> reused=<R> gen=<G> rounds=<N> acc=<A> pp_s=<f> dec_s=<f> draft_ms=<f> verify_ms=<f> tap_ms=<f> reason=<stop|length> slot=<S> host=<H>
     printf("READY max_seq=%d dk=%d selector=%d\n", max_seq, draft_k, use_selector ? 1 : 0);
     fflush(stdout);
 
@@ -1190,7 +1393,11 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         if (line == "PING") { printf("PONG\n"); fflush(stdout); continue; }
-        if (line == "RESET") { kv_tokens.clear(); printf("OK\n"); fflush(stdout); continue; }
+        if (line == "RESET") {
+            for (auto& gs : gpu_slots) { gs.tokens.clear(); gs.sw_valid_start = 0; gs.last_used = 0; }
+            host_slots.clear();
+            printf("OK\n"); fflush(stdout); continue;
+        }
         if (line == "QUIT") { break; }
         if (line.rfind("GEN ", 0) == 0) {
             int req_max = 1024, req_dk = draft_k, req_topk = 0;
@@ -1223,11 +1430,83 @@ int main(int argc, char** argv) {
             if (prompt.empty()) {
                 printf("ERR empty_prompt\n"); fflush(stdout); continue;
             }
-            auto gr = run_generate(ctxs, kv_tokens, prompt, max_seq, req_max, req_dk, use_selector,
+            ++kv_tick;
+            const int P = (int)prompt.size();
+
+            // 1) Check live GPU slots for a Tier-1 hit.
+            int chosen_slot = -1;
+            int best_reuse = -1;
+            int best_evict = 1 << 30;
+            for (int s_i = 0; s_i < n_gpu_slots; ++s_i) {
+                if (P + DF_BLOCK + 2 > gpu_slots[s_i].cap) continue;
+                int r = common_prefix_len(gpu_slots[s_i].tokens, prompt);
+                if (r >= P) r = P - 1;
+                if (r >= gpu_slots[s_i].min_valid_reuse() && is_tier1_match((int)gpu_slots[s_i].tokens.size(), r)) {
+                    int ev = (int)gpu_slots[s_i].tokens.size() - r;
+                    if (r > best_reuse || (r == best_reuse && ev < best_evict)) {
+                        best_reuse = r; best_evict = ev; chosen_slot = s_i;
+                    }
+                }
+            }
+
+            // 2) If no GPU Tier-1 hit, check Host RAM session bank.
+            if (chosen_slot < 0 && host_max_slots > 0) {
+                int best_h = -1, h_best_r = -1, h_best_ev = 1 << 30;
+                for (int i = 0; i < (int)host_slots.size(); ++i) {
+                    int r = common_prefix_len(host_slots[i].tokens, prompt);
+                    if (r >= P) r = P - 1;
+                    if (r >= host_slots[i].min_valid_reuse && is_tier1_match(host_slots[i].len, r)) {
+                        int ev = host_slots[i].len - r;
+                        if (r > h_best_r || (r == h_best_r && ev < h_best_ev)) {
+                            h_best_r = r; h_best_ev = ev; best_h = i;
+                        }
+                    }
+                }
+                if (best_h >= 0) {
+                    // Put back on side slot only if both saved len and new prompt fit cleanly, else main slot 0.
+                    int target = 0;
+                    if (n_gpu_slots > 1 && host_slots[best_h].len <= gpu_slots[1].cap &&
+                        P + DF_BLOCK + 2 <= gpu_slots[1].cap &&
+                        gpu_slots[0].tokens.size() > gpu_slots[1].tokens.size()) {
+                        target = 1;
+                    }
+                    HostKvSession hs = std::move(host_slots[best_h]);
+                    host_slots.erase(host_slots.begin() + best_h);
+                    if ((int)gpu_slots[target].tokens.size() >= host_min_toks) {
+                        save_gpu_slot_to_host(ctxs, target, gpu_slots[target], host_slots,
+                                              host_max_slots, host_max_bytes, host_sw_save, kv_tick);
+                    }
+                    restore_host_to_gpu_slot(ctxs, target, gpu_slots[target], std::move(hs), kv_tick);
+                    chosen_slot = target;
+                }
+            }
+
+            // 3) No Tier-1 hit anywhere: pick smallest eligible GPU slot (protects big chat in slot 0 from probes/new chats!).
+            if (chosen_slot < 0) {
+                int best_sz = 1 << 30;
+                uint64_t best_lru = UINT64_MAX;
+                for (int s_i = 0; s_i < n_gpu_slots; ++s_i) {
+                    if (P + DF_BLOCK + 2 > gpu_slots[s_i].cap) continue;
+                    // For short side chats (< side cap - 4096), prefer side slot unless empty main slot.
+                    int sz = (int)gpu_slots[s_i].tokens.size();
+                    if (sz < best_sz || (sz == best_sz && gpu_slots[s_i].last_used < best_lru)) {
+                        best_sz = sz; best_lru = gpu_slots[s_i].last_used; chosen_slot = s_i;
+                    }
+                }
+                if (chosen_slot < 0) chosen_slot = 0;
+                if ((int)gpu_slots[chosen_slot].tokens.size() >= host_min_toks) {
+                    save_gpu_slot_to_host(ctxs, chosen_slot, gpu_slots[chosen_slot], host_slots,
+                                          host_max_slots, host_max_bytes, host_sw_save, kv_tick);
+                }
+            }
+
+            gpu_slots[chosen_slot].last_used = kv_tick;
+            auto gr = run_generate(ctxs, gpu_slots[chosen_slot], chosen_slot, prompt, req_max, req_dk, use_selector,
                                    req_temp, req_topp, req_topk, req_seed, stop_ids, true, false);
-            printf("DONE prompt=%d reused=%d gen=%zu rounds=%d acc=%d pp_s=%.4f dec_s=%.4f draft_ms=%.2f verify_ms=%.2f tap_ms=%.2f reason=%s\n",
+            printf("DONE prompt=%d reused=%d gen=%zu rounds=%d acc=%d pp_s=%.4f dec_s=%.4f draft_ms=%.2f verify_ms=%.2f tap_ms=%.2f reason=%s slot=%d host=%zu\n",
                    gr.prompt_tokens, gr.reused_tokens, gr.generated.size(), gr.rounds, gr.accepted,
-                   gr.pp_s, gr.dec_s, gr.draft_ms, gr.verify_ms, gr.tap_ms, gr.finish_reason.c_str());
+                   gr.pp_s, gr.dec_s, gr.draft_ms, gr.verify_ms, gr.tap_ms, gr.finish_reason.c_str(),
+                   gr.slot_idx, host_slots.size());
             fflush(stdout);
             continue;
         }
