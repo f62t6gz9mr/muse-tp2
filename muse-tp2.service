@@ -4,17 +4,27 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/l/Documents/项目/muse-sm75
-ExecStart=/home/l/Documents/项目/muse-sm75/start-muse-tp2.sh
+# Replace /path/to/muse-tp2 and model paths with your local installation paths.
+WorkingDirectory=/path/to/muse-tp2
+ExecStart=/path/to/muse-tp2/start-muse-tp2.sh
 Restart=always
 RestartSec=5
 Environment=CUDA_VISIBLE_DEVICES=0,1
+Environment=PYTHON_BIN=/path/to/venv/bin/python
+Environment=MODEL_GGUF=/path/to/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+Environment=DRAFT_GGUF=/path/to/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+Environment=TOKENIZER_DIR=/path/to/models/Muse-Glimmer-1.5-30B-NVFP4
 Environment=MUSE_USE_SELECTOR=1
+Environment=MUSE_USE_ATTN75=1
 Environment=STRATA_SM75_WO_MODE=4
+Environment=STRATA_PP_NTILES=4
 Environment=MUSE_MAX_SEQ=262144
+Environment=MUSE_SIDE_SEQ=16384
+Environment=MUSE_HOST_SLOTS=8
+Environment=MUSE_HOST_RAM_GB=28
 Environment=MUSE_DRAFT_K=7
-StandardOutput=append:/home/l/Documents/项目/muse-sm75/logs/muse-tp2.log
-StandardError=append:/home/l/Documents/项目/muse-sm75/logs/muse-tp2.log
+StandardOutput=append:/path/to/muse-tp2/logs/muse-tp2.log
+StandardError=append:/path/to/muse-tp2/logs/muse-tp2.log
 
 [Install]
 WantedBy=default.target

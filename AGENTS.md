@@ -1,6 +1,8 @@
 # muse-tp2 Maintenance Notes
-- Build source lives in `/home/l/Documents/项目/muse-sm75/engine/src/glimmer/muse_tp2_df.cu` (uses `glimmer_gguf.hpp`, `glimmer_kernels.cuh`, `glimmer_tiled_sm86.cuh`).
-- Compile: `cd /home/l/Documents/项目/muse-sm75 && INCS=$(grep -m1 "INCLUDES =" build-sm75/build.ninja | sed "s/.*= //") && /usr/local/cuda-13.0/bin/nvcc -O3 -std=c++20 -arch=sm_75 --expt-relaxed-constexpr $INCS -Iengine/src/glimmer -Iengine/include -o build-sm75/muse_tp2_df engine/src/glimmer/muse_tp2_df.cu -lcublas`.
-- Do NOT apply target `logit_scale`/`softcap` to draft Top-16 selection; draft GGUF expects raw logits (`1.0f, 0.0f`).
-- Do NOT clamp `df_d_kv_len` to `SW_WIN`; `k_gqa_attention_fp16_w` handles ring wraparound via `pos0 - SW_WIN`.
-- Note: system-level `vllm-dflash2.service` is stopped but still `enabled` on boot; disable it with sudo if you want `muse-tp2.service` to survive reboot without port `:8000` conflict.
+
+- Standalone build uses vendored MIT headers in `third_party/strata/` (`make` -> `build/muse_tp2_df`).
+- Do **NOT** apply target `logit_scale`/`softcap` to draft Top-16 selection; the draft GGUF expects raw logits (`scale=1.0f, softcap=0.0f`).
+- Do **NOT** clamp `df_d_kv_len` to `SW_WIN`; `k_gqa_attention_fp16_w` handles ring wraparound via `pos0 - SW_WIN`.
+- Keep `st.release.sys.global.u32` / `ld.acquire.sys.global.u32` in NVLink AllReduce / signal / top-k merge kernels (plain `volatile` + `__threadfence_system()` can spin-deadlock on Turing NVLink).
+- Keep lock-scoped `SIGINT` abort + unbuffered stdout pipe drain in `muse_server.py` so disconnected streams never shift frames into subsequent requests.
+- Remember to disable any other server bound to `:8000` (e.g., `vllm-dflash2.service`) before enabling `muse-tp2.service` on boot.
