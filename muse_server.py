@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -170,6 +171,7 @@ class EngineClient:
         self.lock = threading.Lock()
         self.proc = None
         self.ready = False
+        self._rx_buf = bytearray()
         self.last_stats = {
             "last_decode_tok_s": 0.0,
             "last_pp_tok_s": 0.0,
@@ -192,17 +194,18 @@ class EngineClient:
             str(self.max_seq),
             str(self.draft_k),
         ]
-        sys.stderr.write(f"[muse-srv] starting engine: {' '.join(cmd)}\n")
+        sys.stderr.write(f"[muse-srv] starting engine: {" ".join(cmd)}\n")
         sys.stderr.flush()
+        self._rx_buf.clear()
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
-        line = self.proc.stdout.readline().strip()
+        raw_line = self._readline()
+        line = raw_line.strip() if raw_line else ""
         if not line.startswith("READY"):
             raise RuntimeError(f"Engine failed to start: got {line!r}")
         self.ready = True
@@ -214,12 +217,140 @@ class EngineClient:
             self.ready = False
             self._start()
 
-    def abort_current(self):
+    def _kill_engine_locked(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+        self._rx_buf.clear()
+        self.ready = False
+
+    def _write_all_locked(self, data: bytes):
+        assert self.proc is not None and self.proc.stdin is not None
+        fd = self.proc.stdin.fileno()
+        mv = memoryview(data)
+        total = 0
+        while total < len(mv):
+            n = os.write(fd, mv[total:])
+            if n <= 0:
+                raise BrokenPipeError("short write to engine stdin")
+            total += n
+
+    def _readline(self, timeout=None):
+        """Read one UTF-8 line from unbuffered proc.stdout.
+        Returns str (with newline if present),  on EOF, or None on timeout.
+        """
+        if self.proc is None or self.proc.stdout is None:
+            return ""
+        fd = self.proc.stdout.fileno()
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            nl = self._rx_buf.find(b"\n")
+            if nl >= 0:
+                out = bytes(self._rx_buf[: nl + 1])
+                del self._rx_buf[: nl + 1]
+                return out.decode("utf-8", errors="replace")
+            wait = None
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    return None
+            rlist, _, _ = select.select([fd], [], [], wait)
+            if not rlist:
+                return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._rx_buf:
+                    out = bytes(self._rx_buf)
+                    self._rx_buf.clear()
+                    return out.decode("utf-8", errors="replace")
+                return ""
+            self._rx_buf.extend(chunk)
+
+    def _send_sigint_locked(self):
         if self.proc is not None and self.proc.poll() is None:
             try:
                 self.proc.send_signal(signal.SIGINT)
             except Exception:
                 pass
+
+    def _resync_stale_locked(self):
+        """Defensive guard: ensure engine stdout has zero leftover lines before sending GEN."""
+        if self.proc is None or self.proc.stdout is None:
+            return
+        fd = self.proc.stdout.fileno()
+        stale = len(self._rx_buf)
+        while True:
+            rlist, _, _ = select.select([fd], [], [], 0.0)
+            if not rlist:
+                break
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                self.ready = False
+                raise RuntimeError("Engine exited unexpectedly during resync")
+            self._rx_buf.extend(chunk)
+            stale += len(chunk)
+        if stale > 0:
+            self._rx_buf.clear()
+            sys.stderr.write(f"[muse-srv] WARN: discarded {stale} stale stdout bytes before GEN; verifying with PING\n")
+            sys.stderr.flush()
+            self._write_all_locked(b"PING\n")
+            t0 = time.monotonic()
+            while True:
+                line = self._readline(timeout=2.0)
+                if line is None:
+                    if time.monotonic() - t0 > 10.0:
+                        sys.stderr.write("[muse-srv] ERROR: PING resync timed out; killing engine\n")
+                        sys.stderr.flush()
+                        self._kill_engine_locked()
+                        raise RuntimeError("Engine resync timeout")
+                    continue
+                if not line:
+                    self._kill_engine_locked()
+                    raise RuntimeError("Engine exited during PING resync")
+                if line.strip() == "PONG":
+                    return
+
+    def _abort_and_drain_locked(self, reason="aborted stream"):
+        """Send SIGINT and drain stdout until DONE/ERR/EOF while still holding self.lock.
+        Guarantees zero cross-request pipe desync even on mid-stream disconnects or exceptions.
+        """
+        t0 = time.monotonic()
+        drained = 0
+        self._send_sigint_locked()
+        last_sig = t0
+        while True:
+            line = self._readline(timeout=0.5)
+            now = time.monotonic()
+            if line is None:
+                if now - t0 > 30.0:
+                    sys.stderr.write(f"[muse-srv] ERROR: {reason} drain timeout after {now - t0:.1f}s ({drained} lines); killing engine\n")
+                    sys.stderr.flush()
+                    self._kill_engine_locked()
+                    return
+                if now - last_sig >= 0.5:
+                    # Resend SIGINT in case first SIGINT hit prefill before g_abort_req=0 reset.
+                    self._send_sigint_locked()
+                    last_sig = now
+                continue
+            if not line:
+                sys.stderr.write(f"[muse-srv] WARN: {reason}: engine EOF during drain after {drained} lines\n")
+                sys.stderr.flush()
+                self.ready = False
+                return
+            s = line.strip()
+            drained += 1
+            if s.startswith("DONE ") or s.startswith("ERR "):
+                ms = (now - t0) * 1000.0
+                sys.stderr.write(f"[muse-srv] {reason}: aborted & drained {drained} lines in {ms:.1f}ms ({s[:80]})\n")
+                sys.stderr.flush()
+                return
+
+    def abort_current(self):
+        # Kept for compatibility; abort+drain is now strictly lock-scoped inside generate_stream finally.
+        pass
 
     def generate_stream(
         self,
@@ -232,7 +363,7 @@ class EngineClient:
         stop_ids=None,
         draft_k: int = None,
     ):
-        """Yields ('tok', token_id) and finally ('done', stats_dict)."""
+        """Yields (tok, token_id) and finally (done, stats_dict)."""
         if stop_ids is None:
             stop_ids = [EOS_ID, EOT_ID]
         dk = draft_k if draft_k is not None else self.draft_k
@@ -244,49 +375,63 @@ class EngineClient:
         )
         with self.lock:
             self._ensure_alive()
+            self._resync_stale_locked()
             assert self.proc is not None and self.proc.stdin and self.proc.stdout
-            self.proc.stdin.write(cmd)
-            self.proc.stdin.flush()
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    self.ready = False
-                    raise RuntimeError("Engine exited unexpectedly")
-                line = line.strip()
-                if line.startswith("TOK "):
-                    yield ("tok", int(line[4:]))
-                elif line.startswith("DONE "):
-                    stats = {}
-                    for part in line[5:].split():
-                        if "=" in part:
-                            k, v = part.split("=", 1)
-                            try:
-                                stats[k] = float(v) if "." in v else int(v)
-                            except ValueError:
-                                stats[k] = v
-                    gen_n = int(stats.get("gen", 0))
-                    dec_s = float(stats.get("dec_s", 0.0))
-                    pp_s = float(stats.get("pp_s", 0.0))
-                    p_n = int(stats.get("prompt", 0))
-                    reused = int(stats.get("reused", 0))
-                    rnd = int(stats.get("rounds", 0))
-                    acc = int(stats.get("acc", 0))
-                    self.last_stats["total_requests"] += 1
-                    self.last_stats["total_gen_tokens"] += gen_n
-                    self.last_stats["total_rounds"] += rnd
-                    self.last_stats["total_accepted"] += acc
-                    self.last_stats["last_prompt_tokens"] = p_n
-                    self.last_stats["last_reused_tokens"] = reused
-                    if dec_s > 0.01 and gen_n > 1:
-                        self.last_stats["last_decode_tok_s"] = (gen_n - 1) / dec_s
-                    if pp_s > 0.001 and p_n > reused:
-                        self.last_stats["last_pp_tok_s"] = (p_n - reused) / pp_s
-                    if rnd > 0:
-                        self.last_stats["last_accept_len"] = acc / rnd
-                    yield ("done", stats)
-                    return
-                elif line.startswith("ERR "):
-                    raise RuntimeError(f"Engine error: {line}")
+            sent_cmd = False
+            done_received = False
+            try:
+                self._write_all_locked(cmd.encode("utf-8"))
+                sent_cmd = True
+            except Exception:
+                self._kill_engine_locked()
+                raise
+            try:
+                while True:
+                    line = self._readline()
+                    if not line:
+                        done_received = True
+                        self.ready = False
+                        raise RuntimeError("Engine exited unexpectedly")
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        yield ("tok", int(line[4:]))
+                    elif line.startswith("DONE "):
+                        done_received = True
+                        stats = {}
+                        for part in line[5:].split():
+                            if "=" in part:
+                                k, v = part.split("=", 1)
+                                try:
+                                    stats[k] = float(v) if "." in v else int(v)
+                                except ValueError:
+                                    stats[k] = v
+                        gen_n = int(stats.get("gen", 0))
+                        dec_s = float(stats.get("dec_s", 0.0))
+                        pp_s = float(stats.get("pp_s", 0.0))
+                        p_n = int(stats.get("prompt", 0))
+                        reused = int(stats.get("reused", 0))
+                        rnd = int(stats.get("rounds", 0))
+                        acc = int(stats.get("acc", 0))
+                        self.last_stats["total_requests"] += 1
+                        self.last_stats["total_gen_tokens"] += gen_n
+                        self.last_stats["total_rounds"] += rnd
+                        self.last_stats["total_accepted"] += acc
+                        self.last_stats["last_prompt_tokens"] = p_n
+                        self.last_stats["last_reused_tokens"] = reused
+                        if dec_s > 0.01 and gen_n > 1:
+                            self.last_stats["last_decode_tok_s"] = (gen_n - 1) / dec_s
+                        if pp_s > 0.001 and p_n > reused:
+                            self.last_stats["last_pp_tok_s"] = (p_n - reused) / pp_s
+                        if rnd > 0:
+                            self.last_stats["last_accept_len"] = acc / rnd
+                        yield ("done", stats)
+                        return
+                    elif line.startswith("ERR "):
+                        done_received = True
+                        raise RuntimeError(f"Engine error: {line}")
+            finally:
+                if sent_cmd and not done_received:
+                    self._abort_and_drain_locked("client disconnect/abort")
 
 
 class IncrementalSegmentDecoder:
@@ -642,7 +787,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 self._log_stats("chat-stream", stats)
             except (BrokenPipeError, ConnectionResetError):
-                ENGINE.abort_current()
+                sys.stderr.write("[muse-http] client disconnected mid-stream\n")
+                sys.stderr.flush()
             except Exception as e:
                 sys.stderr.write(f"[muse-http] stream error: {e}\n")
                 try:
@@ -768,7 +914,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 self._log_stats("cmpl-stream", stats)
             except (BrokenPipeError, ConnectionResetError):
-                ENGINE.abort_current()
+                sys.stderr.write("[muse-http] client disconnected mid-stream\n")
+                sys.stderr.flush()
             return
 
         gen_ids = []
